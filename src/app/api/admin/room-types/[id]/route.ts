@@ -8,7 +8,7 @@ type RouteContext = {
   }>;
 };
 
-// EDIT ROOM TYPE
+// EDIT ROOM TYPE + FASILITAS (amenityIds)
 export async function PATCH(
   request: Request,
   context: RouteContext
@@ -38,6 +38,12 @@ export async function PATCH(
     const capacity = Number(body.capacity);
     const basePrice = Number(body.basePrice);
     const image = String(body.image ?? "").trim();
+    const hasAmenityIds = Array.isArray(body.amenityIds);
+    const amenityIds: string[] = hasAmenityIds
+      ? body.amenityIds
+          .map((item: unknown) => String(item).trim())
+          .filter(Boolean)
+      : [];
 
     if (!name) {
       return NextResponse.json(
@@ -96,21 +102,46 @@ export async function PATCH(
       );
     }
 
-    const updatedRoomType = await prisma.roomType.update({
-      where: {
-        id,
-      },
-      data: {
-        name,
-        description,
-        capacity,
-        basePrice,
-        image: image || null,
-      },
+    const updatedRoomType = await prisma.$transaction(async (tx) => {
+      if (hasAmenityIds) {
+        await tx.roomTypeAmenity.deleteMany({
+          where: { roomTypeId: id },
+        });
+        if (amenityIds.length > 0) {
+          await tx.roomTypeAmenity.createMany({
+            data: amenityIds.map((amenityId) => ({
+              roomTypeId: id,
+              amenityId,
+            })),
+            skipDuplicates: true,
+          });
+        }
+      }
+
+      return tx.roomType.update({
+        where: {
+          id,
+        },
+        data: {
+          name,
+          description,
+          capacity,
+          basePrice,
+          image: image || null,
+        },
+        include: {
+          _count: { select: { rooms: true } },
+          amenities: {
+            include: {
+              amenity: { select: { id: true, name: true } },
+            },
+          },
+        },
+      });
     });
 
     return NextResponse.json({
-      message: "Tipe kamar berhasil diperbarui.",
+      message: "Tipe kamar & fasilitas berhasil diperbarui.",
       roomType: updatedRoomType,
     });
   } catch (error) {
@@ -167,7 +198,6 @@ export async function DELETE(
       );
     }
 
-    // Proteksi: jangan hapus RoomType yang sudah punya unit kamar
     if (roomType._count.rooms > 0) {
       return NextResponse.json(
         {

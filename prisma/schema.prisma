@@ -12,11 +12,14 @@ datasource db {
 enum UserRole {
   USER
   ADMIN
+  KARYAWAN
 }
 
 enum RoomOperationalStatus {
   VACANT
   OCCUPIED
+  MAKE_UP_ROOM
+  CHECKED_OUT
   OUT_OF_ORDER
 }
 

@@ -11,10 +11,14 @@ type RouteContext = {
 const allowedStatuses = [
   "VACANT",
   "OCCUPIED",
+  "MAKE_UP_ROOM",
+  "CHECKED_OUT",
   "OUT_OF_ORDER",
 ] as const;
 
-// EDIT UNIT KAMAR
+type RoomStatusValue = (typeof allowedStatuses)[number];
+
+// EDIT UNIT KAMAR / UPDATE STATUS KEBERSIHAN KAMAR
 export async function PATCH(
   request: Request,
   context: RouteContext
@@ -29,7 +33,8 @@ export async function PATCH(
       );
     }
 
-    if (session.user.role !== "ADMIN") {
+    const role = session.user.role;
+    if (role !== "ADMIN" && role !== "KARYAWAN") {
       return NextResponse.json(
         { message: "Forbidden" },
         { status: 403 }
@@ -39,10 +44,113 @@ export async function PATCH(
     const { id } = await context.params;
     const body = await request.json();
 
-    const roomNumber = String(body.roomNumber ?? "").trim();
-    const floor = String(body.floor ?? "").trim();
-    const roomTypeId = String(body.roomTypeId ?? "").trim();
-    const status = String(body.status ?? "").trim();
+    const currentRoom = await prisma.room.findUnique({
+      where: {
+        id,
+      },
+      include: {
+        reservations: {
+          where: {
+            status: "CHECKED_IN",
+          },
+          select: {
+            id: true,
+            bookingCode: true,
+            user: {
+              select: {
+                name: true,
+              },
+            },
+          },
+          take: 1,
+        },
+      },
+    });
+
+    if (!currentRoom) {
+      return NextResponse.json(
+        { message: "Unit kamar tidak ditemukan." },
+        { status: 404 }
+      );
+    }
+
+    const activeStay = currentRoom.reservations[0] ?? null;
+
+    let requestedStatus = String(
+      body.status ?? currentRoom.status
+    ).trim() as RoomStatusValue;
+
+    if (!allowedStatuses.includes(requestedStatus)) {
+      return NextResponse.json(
+        { message: "Status kamar tidak valid." },
+        { status: 400 }
+      );
+    }
+
+    // Jika kamar sedang ada tamu CHECKED_IN (misal menginap 3 hari, hari ke-2 minta dibersihkan / MAKE_UP_ROOM),
+    // lalu selesai dibersihkan (dikirim VACANT, OCCUPIED, atau finishCleaning), otomatis kembalikan ke OCCUPIED!
+    if (
+      activeStay &&
+      (body.finishCleaning === true ||
+        ((currentRoom.status === "CHECKED_OUT" ||
+          currentRoom.status === "MAKE_UP_ROOM") &&
+          (requestedStatus === "VACANT" ||
+            requestedStatus === "OCCUPIED")))
+    ) {
+      requestedStatus = "OCCUPIED";
+    }
+
+    // Jika kamar sedang ada tamu menginap (activeStay) dan belum check-out,
+    // jangan izinkan statusnya diubah menjadi VACANT (kosong) secara paksa.
+    if (activeStay && requestedStatus === "VACANT") {
+      return NextResponse.json(
+        {
+          message: `Kamar ${currentRoom.roomNumber} masih ditempati oleh tamu (${activeStay.user.name}). Jika diminta dibersihkan saat tamu masih menginap, pilih status Make Up Room.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    // Jika role KARYAWAN (atau mode update status cepat):
+    if (role === "KARYAWAN" || body.onlyStatus === true) {
+      const updatedRoom = await prisma.room.update({
+        where: { id },
+        data: {
+          status: requestedStatus,
+        },
+        include: {
+          roomType: true,
+        },
+      });
+
+      const statusMsg =
+        requestedStatus === "OCCUPIED" && activeStay
+          ? `Kamar ${updatedRoom.roomNumber} selesai dibersihkan. Status kembali Occupied (Tamu: ${activeStay.user.name}).`
+          : requestedStatus === "MAKE_UP_ROOM"
+            ? `Kamar ${updatedRoom.roomNumber} ditandai Make Up Room (tamu minta dibersihkan${activeStay ? ` · ${activeStay.user.name}` : ""}).`
+            : requestedStatus === "VACANT"
+              ? `Kamar ${updatedRoom.roomNumber} selesai dibersihkan dan kini Siap Huni (Vacant).`
+              : requestedStatus === "CHECKED_OUT"
+                ? `Kamar ${updatedRoom.roomNumber} ditandai Checked Out (perlu dibersihkan setelah tamu keluar).`
+                : `Status Kamar ${updatedRoom.roomNumber} berhasil diubah menjadi ${requestedStatus}.`;
+
+      return NextResponse.json({
+        message: statusMsg,
+        room: updatedRoom,
+      });
+    }
+
+    // Role ADMIN: bisa mengubah nomor kamar, lantai, tipe kamar, dan status
+    const roomNumber = String(
+      body.roomNumber ?? currentRoom.roomNumber
+    ).trim();
+    const floor =
+      body.floor !== undefined
+        ? String(body.floor ?? "").trim()
+        : (currentRoom.floor ?? "");
+    const roomTypeId = String(
+      body.roomTypeId ?? currentRoom.roomTypeId
+    ).trim();
 
     if (!roomNumber) {
       return NextResponse.json(
@@ -58,31 +166,6 @@ export async function PATCH(
       );
     }
 
-    if (
-      !allowedStatuses.includes(
-        status as (typeof allowedStatuses)[number]
-      )
-    ) {
-      return NextResponse.json(
-        { message: "Status kamar tidak valid." },
-        { status: 400 }
-      );
-    }
-
-    const currentRoom = await prisma.room.findUnique({
-      where: {
-        id,
-      },
-    });
-
-    if (!currentRoom) {
-      return NextResponse.json(
-        { message: "Unit kamar tidak ditemukan." },
-        { status: 404 }
-      );
-    }
-
-    // Pastikan nomor kamar tidak dipakai unit lain
     const duplicateRoomNumber =
       await prisma.room.findFirst({
         where: {
@@ -100,7 +183,6 @@ export async function PATCH(
       );
     }
 
-    // Pastikan RoomType valid
     const roomType = await prisma.roomType.findUnique({
       where: {
         id: roomTypeId,
@@ -118,19 +200,12 @@ export async function PATCH(
       where: {
         id,
       },
-
       data: {
         roomNumber,
         floor: floor || null,
         roomTypeId,
-
-        status:
-          status as
-            | "VACANT"
-            | "OCCUPIED"
-            | "OUT_OF_ORDER",
+        status: requestedStatus,
       },
-
       include: {
         roomType: true,
       },
@@ -154,7 +229,7 @@ export async function PATCH(
   }
 }
 
-// DELETE UNIT KAMAR
+// DELETE UNIT KAMAR (Hanya ADMIN)
 export async function DELETE(
   request: Request,
   context: RouteContext
@@ -182,7 +257,6 @@ export async function DELETE(
       where: {
         id,
       },
-
       include: {
         _count: {
           select: {
@@ -199,7 +273,6 @@ export async function DELETE(
       );
     }
 
-    // Jangan hapus kamar yang sudah pernah dipakai reservasi
     if (room._count.reservations > 0) {
       return NextResponse.json(
         {
@@ -226,7 +299,7 @@ export async function DELETE(
 
     return NextResponse.json(
       {
-        message: "Gagal menghapus unit kamar.",
+        message: "Gagal memperbarui atau menghapus unit kamar.",
       },
       {
         status: 500,

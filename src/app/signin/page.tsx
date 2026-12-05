@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useState } from "react";
-import { signIn } from "next-auth/react";
+import { getSession, signIn } from "next-auth/react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 
@@ -45,7 +45,16 @@ export default function SignInPage() {
         return;
       }
 
-      router.push("/");
+      const session = await getSession();
+      const userRole = session?.user?.role;
+      const targetUrl =
+        userRole === "ADMIN"
+          ? "/admin"
+          : userRole === "KARYAWAN"
+            ? "/admin/rooms"
+            : "/";
+
+      router.replace(targetUrl);
       router.refresh();
     } catch {
       setError(

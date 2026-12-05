@@ -3,9 +3,14 @@ import { NextResponse } from "next/server";
 import { randomBytes } from "crypto";
 import { auth } from "../../../../auth";
 import { prisma } from "../../../../lib/prisma";
+import {
+  expirePendingDpReservations,
+  getDpDeadline,
+  getDpHoldCutoff,
+  isDpExpiredNote,
+} from "../../../../lib/reservation-expiry";
 
 const BLOCKING_STATUSES = [
-  "PENDING_DP",
   "WAITING_DP_VERIFICATION",
   "CONFIRMED",
   "CHECKED_IN",
@@ -62,9 +67,11 @@ async function requireUser() {
 export async function POST(request: Request) {
   try {
     const access = await requireUser();
+
     if (access.error) return access.error;
 
     const userId = access.userId;
+
     if (!userId) {
       return NextResponse.json(
         { message: "Sesi tidak valid." },
@@ -112,7 +119,10 @@ export async function POST(request: Request) {
       !datePattern.test(checkOut)
     ) {
       return NextResponse.json(
-        { message: "Format tanggal harus YYYY-MM-DD." },
+        {
+          message:
+            "Format tanggal harus YYYY-MM-DD.",
+        },
         { status: 400 }
       );
     }
@@ -136,26 +146,36 @@ export async function POST(request: Request) {
     }
 
     if (
-      checkInDate.toISOString().slice(0, 10) !== checkIn ||
-      checkOutDate.toISOString().slice(0, 10) !== checkOut
+      checkInDate.toISOString().slice(0, 10) !==
+        checkIn ||
+      checkOutDate.toISOString().slice(0, 10) !==
+        checkOut
     ) {
       return NextResponse.json(
-        { message: "Tanggal reservasi tidak valid." },
+        {
+          message:
+            "Tanggal reservasi tidak valid.",
+        },
         { status: 400 }
       );
     }
 
-    const dateParts = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Asia/Jakarta",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(new Date());
+    const dateParts = new Intl.DateTimeFormat(
+      "en-GB",
+      {
+        timeZone: "Asia/Jakarta",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }
+    ).formatToParts(new Date());
 
     const part = (name: string) =>
-      dateParts.find((x) => x.type === name)?.value ?? "";
+      dateParts.find((item) => item.type === name)
+        ?.value ?? "";
 
-    const today = `${part("year")}-${part("month")}-${part("day")}`;
+    const today =
+      `${part("year")}-${part("month")}-${part("day")}`;
 
     if (checkIn < today) {
       return NextResponse.json(
@@ -191,7 +211,8 @@ export async function POST(request: Request) {
     if (guestCount > roomType.capacity) {
       return NextResponse.json(
         {
-          message: `Kapasitas maksimal ${roomType.capacity} tamu.`,
+          message:
+            `Kapasitas maksimal ${roomType.capacity} tamu.`,
         },
         { status: 400 }
       );
@@ -200,21 +221,36 @@ export async function POST(request: Request) {
     const DAY = 24 * 60 * 60 * 1000;
 
     const nights =
-      (checkOutDate.getTime() - checkInDate.getTime()) /
+      (checkOutDate.getTime() -
+        checkInDate.getTime()) /
       DAY;
 
     const totalPrice = nights * roomType.basePrice;
 
-    const dpSetting = await prisma.systemSetting.findUnique({
-      where: { key: "BOOKING_DP_AMOUNT" },
-    });
+    if (
+      !Number.isSafeInteger(totalPrice) ||
+      totalPrice <= 0
+    ) {
+      return NextResponse.json(
+        {
+          message:
+            "Total harga reservasi tidak valid.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const dpSetting =
+      await prisma.systemSetting.findUnique({
+        where: { key: "BOOKING_DP_AMOUNT" },
+      });
 
     const dpAmount = Number(
       dpSetting?.value ?? "100000"
     );
 
     if (
-      !Number.isInteger(dpAmount) ||
+      !Number.isSafeInteger(dpAmount) ||
       dpAmount <= 0
     ) {
       return NextResponse.json(
@@ -223,37 +259,55 @@ export async function POST(request: Request) {
       );
     }
 
+    // Bersihkan reservasi DP yang telah kedaluwarsa.
+    // Pemeriksaan cutoff di bawah tetap dilakukan,
+    // sehingga kamar yang kedaluwarsa tidak terus tertahan.
+    await expirePendingDpReservations();
+
     const reservation = await prisma.$transaction(
       async (tx) => {
-        // Kunci transaksi berdasarkan tipe kamar.
+        // Serialisasi proses booking untuk tipe kamar yang sama.
         await tx.$queryRaw`
           SELECT pg_advisory_xact_lock(
             hashtext(${roomTypeId})
           )::text AS locked
         `;
 
-        const availableRoom = await tx.room.findFirst({
-          where: {
-            roomTypeId,
-            status: "VACANT",
-            reservations: {
-              none: {
-                status: {
-                  in: [...BLOCKING_STATUSES],
-                },
-                checkIn: {
-                  lt: checkOutDate,
-                },
-                checkOut: {
-                  gt: checkInDate,
+        const dpHoldCutoff = getDpHoldCutoff();
+
+        const availableRoom =
+          await tx.room.findFirst({
+            where: {
+              roomTypeId,
+              status: "VACANT",
+              reservations: {
+                none: {
+                  checkIn: {
+                    lt: checkOutDate,
+                  },
+                  checkOut: {
+                    gt: checkInDate,
+                  },
+                  OR: [
+                    {
+                      status: {
+                        in: [...BLOCKING_STATUSES],
+                      },
+                    },
+                    {
+                      status: "PENDING_DP",
+                      createdAt: {
+                        gt: dpHoldCutoff,
+                      },
+                    },
+                  ],
                 },
               },
             },
-          },
-          orderBy: {
-            roomNumber: "asc",
-          },
-        });
+            orderBy: {
+              roomNumber: "asc",
+            },
+          });
 
         if (!availableRoom) return null;
 
@@ -320,6 +374,9 @@ export async function POST(request: Request) {
           totalPrice: reservation.totalPrice,
           dpAmount: reservation.dpAmount,
           status: reservation.status,
+          dpDeadline: getDpDeadline(
+            reservation.createdAt
+          ).toISOString(),
           room: {
             id: reservation.room.id,
             roomNumber: reservation.room.roomNumber,
@@ -330,7 +387,10 @@ export async function POST(request: Request) {
       { status: 201 }
     );
   } catch (error) {
-    console.error("CREATE RESERVATION ERROR:", error);
+    console.error(
+      "CREATE RESERVATION ERROR:",
+      error
+    );
 
     return NextResponse.json(
       { message: "Gagal membuat reservasi." },
@@ -342,9 +402,11 @@ export async function POST(request: Request) {
 export async function GET() {
   try {
     const access = await requireUser();
+
     if (access.error) return access.error;
 
     const userId = access.userId;
+
     if (!userId) {
       return NextResponse.json(
         { message: "Sesi tidak valid." },
@@ -352,31 +414,70 @@ export async function GET() {
       );
     }
 
-    const reservations = await prisma.reservation.findMany({
-      where: { userId },
-      select: {
-        id: true,
-        bookingCode: true,
-        checkIn: true,
-        checkOut: true,
-        totalPrice: true,
-        status: true,
-        room: {
-          select: {
-            roomNumber: true,
-            roomType: {
-              select: { name: true },
+    await expirePendingDpReservations();
+
+    const reservations =
+      await prisma.reservation.findMany({
+        where: { userId },
+        select: {
+          id: true,
+          bookingCode: true,
+          checkIn: true,
+          checkOut: true,
+          totalPrice: true,
+          status: true,
+          createdAt: true,
+          payments: {
+            where: {
+              type: "DP",
+            },
+            select: {
+              notes: true,
+            },
+          },
+          room: {
+            select: {
+              roomNumber: true,
+              roomType: {
+                select: {
+                  name: true,
+                },
+              },
             },
           },
         },
-      },
-      orderBy: {
-        createdAt: "desc",
-      },
-    });
+        orderBy: {
+          createdAt: "desc",
+        },
+      });
+
+    const data = reservations.map(
+      ({
+        createdAt,
+        payments,
+        ...reservation
+      }) => {
+        const isExpired =
+          reservation.status === "CANCELLED" &&
+          payments.some((payment) =>
+            isDpExpiredNote(payment.notes)
+          );
+
+        return {
+          ...reservation,
+          isExpired,
+          dpDeadline:
+            reservation.status === "PENDING_DP"
+              ? getDpDeadline(
+                  createdAt
+                ).toISOString()
+              : null,
+        };
+      }
+    );
 
     return NextResponse.json(
-      { reservations },
+      { reservations: data },
       {
         headers: {
           "Cache-Control": "private, no-store",
@@ -384,7 +485,10 @@ export async function GET() {
       }
     );
   } catch (error) {
-    console.error("LIST RESERVATIONS ERROR:", error);
+    console.error(
+      "LIST RESERVATIONS ERROR:",
+      error
+    );
 
     return NextResponse.json(
       { message: "Gagal mengambil reservasi." },

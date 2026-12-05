@@ -2,6 +2,13 @@
 import { NextResponse } from "next/server";
 import { auth } from "../../../../../../auth";
 import { prisma } from "../../../../../../lib/prisma";
+import {
+  DP_EXPIRED_MESSAGE,
+  DP_EXPIRED_NOTE,
+  expirePendingDpReservations,
+  getDpHoldCutoff,
+  isDpExpiredNote,
+} from "../../../../../../lib/reservation-expiry";
 
 type Context = {
   params: Promise<{ id: string }>;
@@ -90,7 +97,10 @@ export async function POST(
       request.headers.get("content-length") ?? 0
     );
 
-    if (contentLength > MAX_BODY_BYTES) {
+    if (
+      Number.isFinite(contentLength) &&
+      contentLength > MAX_BODY_BYTES
+    ) {
       return NextResponse.json(
         { message: "Bukti pembayaran terlalu besar." },
         { status: 413 }
@@ -99,7 +109,10 @@ export async function POST(
 
     const rawBody = await request.text();
 
-    if (rawBody.length > MAX_BODY_BYTES) {
+    if (
+      Buffer.byteLength(rawBody, "utf8") >
+      MAX_BODY_BYTES
+    ) {
       return NextResponse.json(
         { message: "Bukti pembayaran terlalu besar." },
         { status: 413 }
@@ -140,6 +153,11 @@ export async function POST(
 
     const { id } = await context.params;
 
+    // Membersihkan reservasi lama terlebih dahulu.
+    // Pemeriksaan deadline tetap dilakukan kembali
+    // di dalam transaksi sebelum bukti diterima.
+    await expirePendingDpReservations();
+
     const outcome = await prisma.$transaction(
       async (tx) => {
         const reservation =
@@ -151,6 +169,7 @@ export async function POST(
             select: {
               id: true,
               status: true,
+              createdAt: true,
               payments: {
                 where: {
                   type: "DP",
@@ -158,6 +177,7 @@ export async function POST(
                 select: {
                   id: true,
                   status: true,
+                  notes: true,
                 },
               },
             },
@@ -165,11 +185,21 @@ export async function POST(
 
         if (!reservation) return "NOT_FOUND";
 
+        const dp = reservation.payments[0];
+
+        // Reservasi yang sudah ditandai kedaluwarsa
+        // tidak boleh mengirim bukti pembayaran lagi.
+        if (
+          reservation.status === "CANCELLED" &&
+          dp &&
+          isDpExpiredNote(dp.notes)
+        ) {
+          return "EXPIRED";
+        }
+
         if (reservation.status !== "PENDING_DP") {
           return "NOT_PENDING";
         }
-
-        const dp = reservation.payments[0];
 
         if (
           !dp ||
@@ -179,6 +209,63 @@ export async function POST(
           return "NOT_PENDING";
         }
 
+        // Hitung batas waktu sedekat mungkin dengan
+        // perubahan status pembayaran.
+        const cutoff = getDpHoldCutoff();
+
+        if (reservation.createdAt <= cutoff) {
+          const cancelled =
+            await tx.reservation.updateMany({
+              where: {
+                id,
+                userId: session.user.id,
+                status: "PENDING_DP",
+                createdAt: {
+                  lte: cutoff,
+                },
+                payments: {
+                  some: {
+                    id: dp.id,
+                    status: {
+                      in: ["UNPAID", "REJECTED"],
+                    },
+                  },
+                },
+              },
+              data: {
+                status: "CANCELLED",
+              },
+            });
+
+          if (cancelled.count !== 1) {
+            return "STATE_CONFLICT";
+          }
+
+          const marked =
+            await tx.payment.updateMany({
+              where: {
+                id: dp.id,
+                status: {
+                  in: ["UNPAID", "REJECTED"],
+                },
+              },
+              data: {
+                notes: dp.notes?.trim()
+                  ? `${DP_EXPIRED_NOTE}\n${dp.notes.trim()}`
+                  : DP_EXPIRED_NOTE,
+              },
+            });
+
+          if (marked.count !== 1) {
+            throw new Error(
+              "RESERVATION_STATE_CONFLICT"
+            );
+          }
+
+          return "EXPIRED";
+        }
+
+        // Simpan bukti pembayaran secara atomik.
         const updated = await tx.payment.updateMany({
           where: {
             id: dp.id,
@@ -198,23 +285,30 @@ export async function POST(
         });
 
         if (updated.count !== 1) {
-          return "NOT_PENDING";
+          return "STATE_CONFLICT";
         }
 
-        const confirmed =
+        // Pastikan reservasi belum berubah status.
+        // Jika gagal, transaksi membatalkan perubahan DP.
+        const waiting =
           await tx.reservation.updateMany({
             where: {
               id,
               userId: session.user.id,
               status: "PENDING_DP",
+              createdAt: {
+                gt: cutoff,
+              },
             },
             data: {
               status: "WAITING_DP_VERIFICATION",
             },
           });
 
-        if (confirmed.count !== 1) {
-          throw new Error("RESERVATION_STATE_CONFLICT");
+        if (waiting.count !== 1) {
+          throw new Error(
+            "RESERVATION_STATE_CONFLICT"
+          );
         }
 
         return "OK";
@@ -225,6 +319,27 @@ export async function POST(
       return NextResponse.json(
         { message: "Reservasi tidak ditemukan." },
         { status: 404 }
+      );
+    }
+
+    if (outcome === "EXPIRED") {
+      return NextResponse.json(
+        {
+          message: DP_EXPIRED_MESSAGE,
+          status: "CANCELLED",
+          isExpired: true,
+        },
+        { status: 410 }
+      );
+    }
+
+    if (outcome === "STATE_CONFLICT") {
+      return NextResponse.json(
+        {
+          message:
+            "Status pembayaran berubah. Muat ulang halaman sebelum mencoba kembali.",
+        },
+        { status: 409 }
       );
     }
 
@@ -249,7 +364,10 @@ export async function POST(
       error.message === "RESERVATION_STATE_CONFLICT"
     ) {
       return NextResponse.json(
-        { message: "Status reservasi berubah. Muat ulang." },
+        {
+          message:
+            "Status reservasi berubah. Muat ulang halaman.",
+        },
         { status: 409 }
       );
     }

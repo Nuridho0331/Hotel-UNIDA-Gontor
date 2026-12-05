@@ -4,9 +4,9 @@
 /* eslint-disable @next/next/no-img-element */
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useSession } from "next-auth/react";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, Suspense, useEffect, useState } from "react";
 
 type RoomType = {
   id: string;
@@ -76,9 +76,10 @@ async function fetchRoom(id: string): Promise<RoomType> {
   return data as RoomType;
 }
 
-export default function RoomDetailPage() {
+function RoomDetailContent() {
   const params = useParams();
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { data: session, status: sessionStatus } =
     useSession();
 
@@ -87,13 +88,17 @@ export default function RoomDetailPage() {
   const id =
     typeof params.id === "string" ? params.id : "";
 
+  const initialCheckIn = searchParams.get("checkIn") ?? "";
+  const initialCheckOut = searchParams.get("checkOut") ?? "";
+  const initialGuests = searchParams.get("guests") ?? "1";
+
   const [result, setResult] = useState<RoomResult | null>(
     null
   );
 
-  const [checkIn, setCheckIn] = useState("");
-  const [checkOut, setCheckOut] = useState("");
-  const [guests, setGuests] = useState("1");
+  const [checkIn, setCheckIn] = useState(initialCheckIn);
+  const [checkOut, setCheckOut] = useState(initialCheckOut);
+  const [guests, setGuests] = useState(initialGuests);
 
   const [checkingAvailability, setCheckingAvailability] =
     useState(false);
@@ -150,6 +155,48 @@ export default function RoomDetailPage() {
       active = false;
     };
   }, [id]);
+
+  // Jika pengguna datang dari form pencarian tanggal di /rooms, otomatis cek ketersediaan.
+  useEffect(() => {
+    if (!id || !initialCheckIn || !initialCheckOut) return;
+
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        setCheckingAvailability(true);
+        setAvailabilityError("");
+        const query = new URLSearchParams({
+          checkIn: initialCheckIn,
+          checkOut: initialCheckOut,
+          guests: initialGuests || "1",
+        });
+        const response = await fetch(
+          `/api/rooms/${id}/availability?${query.toString()}`,
+          { cache: "no-store" }
+        );
+        const data = await response.json();
+        if (!active) return;
+        if (!response.ok) {
+          setAvailabilityError(data.message || "Gagal mengecek ketersediaan.");
+          return;
+        }
+        setAvailability(data);
+      } catch {
+        if (active) {
+          setAvailabilityError("Gagal mengecek ketersediaan kamar.");
+        }
+      } finally {
+        if (active) {
+          setCheckingAvailability(false);
+        }
+      }
+    }, 0);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [id, initialCheckIn, initialCheckOut, initialGuests]);
 
   function resetAvailability() {
     setAvailability(null);
@@ -565,5 +612,19 @@ export default function RoomDetailPage() {
         </div>
       </section>
     </main>
+  );
+}
+
+export default function RoomDetailPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="min-h-screen bg-neutral-50 pt-32 text-center text-neutral-500">
+          Memuat detail kamar...
+        </main>
+      }
+    >
+      <RoomDetailContent />
+    </Suspense>
   );
 }
