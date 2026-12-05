@@ -1,4 +1,5 @@
 import Link from "next/link";
+import HomeSearchBar from "./components/HomeSearchBar";
 
 export default function HomePage() {
   return (
@@ -55,6 +56,8 @@ export default function HomePage() {
         </div>
       </section>
 
+      {/* ================= PENCARIAN CEPAT ================= */}
+      <HomeSearchBar />
 
       {/* ================= INTRO ================= */}
       <section className="mx-auto max-w-7xl px-6 py-20 lg:px-10">

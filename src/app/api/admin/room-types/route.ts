@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { auth } from "../../../../../auth";
 import { prisma } from "../../../../../lib/prisma";
 
-// GET semua tipe kamar
+// GET semua tipe kamar beserta daftar fasilitasnya
 export async function GET() {
   try {
     const session = await auth();
@@ -14,7 +14,10 @@ export async function GET() {
       );
     }
 
-    if (session.user.role !== "ADMIN") {
+    if (
+      session.user.role !== "ADMIN" &&
+      session.user.role !== "KARYAWAN"
+    ) {
       return NextResponse.json(
         { message: "Forbidden" },
         { status: 403 }
@@ -23,12 +26,22 @@ export async function GET() {
 
     const roomTypes = await prisma.roomType.findMany({
       orderBy: {
-        createdAt: "desc",
+        basePrice: "desc",
       },
       include: {
         _count: {
           select: {
             rooms: true,
+          },
+        },
+        amenities: {
+          include: {
+            amenity: {
+              select: {
+                id: true,
+                name: true,
+              },
+            },
           },
         },
       },
@@ -45,7 +58,7 @@ export async function GET() {
   }
 }
 
-// CREATE tipe kamar
+// CREATE tipe kamar beserta relasi fasilitas (amenityIds)
 export async function POST(request: Request) {
   try {
     const session = await auth();
@@ -71,6 +84,11 @@ export async function POST(request: Request) {
     const capacity = Number(body.capacity);
     const basePrice = Number(body.basePrice);
     const image = String(body.image ?? "").trim();
+    const amenityIds: string[] = Array.isArray(body.amenityIds)
+      ? body.amenityIds
+          .map((id: unknown) => String(id).trim())
+          .filter(Boolean)
+      : [];
 
     if (!name) {
       return NextResponse.json(
@@ -120,6 +138,23 @@ export async function POST(request: Request) {
         capacity,
         basePrice,
         image: image || null,
+        ...(amenityIds.length > 0
+          ? {
+              amenities: {
+                create: amenityIds.map((amenityId) => ({
+                  amenityId,
+                })),
+              },
+            }
+          : {}),
+      },
+      include: {
+        _count: { select: { rooms: true } },
+        amenities: {
+          include: {
+            amenity: { select: { id: true, name: true } },
+          },
+        },
       },
     });
 

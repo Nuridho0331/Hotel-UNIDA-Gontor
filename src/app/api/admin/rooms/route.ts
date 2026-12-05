@@ -13,7 +13,10 @@ export async function GET() {
       );
     }
 
-    if (session.user.role !== "ADMIN") {
+    if (
+      session.user.role !== "ADMIN" &&
+      session.user.role !== "KARYAWAN"
+    ) {
       return NextResponse.json(
         { message: "Forbidden" },
         { status: 403 }
@@ -23,6 +26,26 @@ export async function GET() {
     const rooms = await prisma.room.findMany({
       include: {
         roomType: true,
+        reservations: {
+          where: {
+            status: "CHECKED_IN",
+          },
+          select: {
+            id: true,
+            bookingCode: true,
+            checkIn: true,
+            checkOut: true,
+            user: {
+              select: {
+                name: true,
+              },
+            },
+          },
+          orderBy: {
+            checkIn: "desc",
+          },
+          take: 1,
+        },
       },
       orderBy: {
         roomNumber: "asc",
@@ -53,7 +76,7 @@ export async function POST(request: Request) {
 
     if (session.user.role !== "ADMIN") {
       return NextResponse.json(
-        { message: "Forbidden" },
+        { message: "Hanya Staf / Admin yang dapat menambah unit kamar." },
         { status: 403 }
       );
     }
@@ -109,10 +132,7 @@ export async function POST(request: Request) {
         roomNumber,
         floor: floor || null,
         roomTypeId,
-
-        // status otomatis VACANT dari schema Prisma
       },
-
       include: {
         roomType: true,
       },

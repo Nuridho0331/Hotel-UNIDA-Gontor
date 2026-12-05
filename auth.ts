@@ -74,11 +74,13 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
             id: token.sub,
           },
           select: {
+            name: true,
             role: true,
           },
         });
 
         if (dbUser) {
+          token.name = dbUser.name;
           token.role = dbUser.role;
         }
       }
